@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from converter import ConversionError, convert_csv_file
+from converter import HAS_OPENPYXL, ConversionError, convert_csv_file, convert_csv_to_xlsx
 
 ORG_NAME = "NextLab"
 APP_NAME = "CSVEncodingFixer"
@@ -36,27 +36,33 @@ APP_NAME = "CSVEncodingFixer"
 class ConversionWorker(QThread):
     """GUI가 멈추지 않도록 백그라운드 스레드에서 변환을 수행한다."""
 
-    file_succeeded = Signal(str, str, str)  # source, encoding, output
-    file_failed = Signal(str, str)  # source, reason
+    file_succeeded = Signal(str, str, str, str)  # source, format_label, encoding, output
+    file_failed = Signal(str, str, str)  # source, format_label, reason
     finished_all = Signal()
 
-    def __init__(self, paths, output_dir: str | None = None):
+    def __init__(self, paths, output_dir: str | None = None, also_xlsx: bool = False):
         super().__init__()
         self._paths = paths
         self._output_dir = output_dir
+        self._also_xlsx = also_xlsx
 
     def run(self):
         for path in self._paths:
-            try:
-                result = convert_csv_file(path, output_dir=self._output_dir)
-                self.file_succeeded.emit(
-                    result.source_path, result.encoding_used, result.output_path
-                )
-            except ConversionError as exc:
-                self.file_failed.emit(path, str(exc))
-            except Exception as exc:  # 예상 못한 오류도 GUI를 죽이지 않고 표시
-                self.file_failed.emit(path, f"알 수 없는 오류: {exc}")
+            self._convert_one(path, "CSV (UTF-8 BOM)", convert_csv_file)
+            if self._also_xlsx:
+                self._convert_one(path, "Excel (xlsx)", convert_csv_to_xlsx)
         self.finished_all.emit()
+
+    def _convert_one(self, path: str, format_label: str, converter_fn) -> None:
+        try:
+            result = converter_fn(path, output_dir=self._output_dir)
+            self.file_succeeded.emit(
+                result.source_path, format_label, result.encoding_used, result.output_path
+            )
+        except ConversionError as exc:
+            self.file_failed.emit(path, format_label, str(exc))
+        except Exception as exc:  # 예상 못한 오류도 GUI를 죽이지 않고 표시
+            self.file_failed.emit(path, format_label, f"알 수 없는 오류: {exc}")
 
 
 class DropArea(QLabel):
@@ -124,6 +130,17 @@ class MainWindow(QMainWindow):
         self.browse_button = QPushButton("찾아보기...")
         self.browse_button.clicked.connect(self.on_browse_output_dir)
 
+        also_xlsx = self.settings.value("also_xlsx", False)
+        if isinstance(also_xlsx, str):
+            also_xlsx = also_xlsx.lower() == "true"
+
+        self.xlsx_checkbox = QCheckBox("Excel(.xlsx) 파일로도 저장")
+        self.xlsx_checkbox.setChecked(also_xlsx and HAS_OPENPYXL)
+        self.xlsx_checkbox.toggled.connect(self.on_xlsx_toggled)
+        if not HAS_OPENPYXL:
+            self.xlsx_checkbox.setEnabled(False)
+            self.xlsx_checkbox.setToolTip("openpyxl 패키지가 설치되어 있지 않습니다. (pip install openpyxl)")
+
         self.log_area = QTextEdit()
         self.log_area.setReadOnly(True)
 
@@ -140,6 +157,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(button_row)
         layout.addWidget(self.same_folder_checkbox)
         layout.addLayout(output_dir_row)
+        layout.addWidget(self.xlsx_checkbox)
         layout.addWidget(QLabel("변환 로그"))
         layout.addWidget(self.log_area, stretch=3)
 
@@ -180,6 +198,9 @@ class MainWindow(QMainWindow):
             self.output_dir_edit.setText(directory)
             self.settings.setValue("custom_output_dir", directory)
 
+    def on_xlsx_toggled(self, checked: bool) -> None:
+        self.settings.setValue("also_xlsx", checked)
+
     def handle_files(self, paths: list[str]) -> None:
         csv_paths = []
         for path in paths:
@@ -206,25 +227,27 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "안내", "이전 변환이 아직 진행 중입니다. 잠시 후 다시 시도하세요.")
             return
 
+        also_xlsx = self.xlsx_checkbox.isChecked() and HAS_OPENPYXL
+
         self.select_button.setEnabled(False)
-        self._worker = ConversionWorker(csv_paths, output_dir=output_dir)
+        self._worker = ConversionWorker(csv_paths, output_dir=output_dir, also_xlsx=also_xlsx)
         self._worker.file_succeeded.connect(self.on_file_succeeded)
         self._worker.file_failed.connect(self.on_file_failed)
         self._worker.finished_all.connect(self.on_all_finished)
         self._worker.start()
 
-    def on_file_succeeded(self, source: str, encoding: str, output: str) -> None:
+    def on_file_succeeded(self, source: str, format_label: str, encoding: str, output: str) -> None:
         self.log(
-            f"성공: {os.path.basename(source)}  |  감지된 인코딩: {encoding}  |  "
-            f"저장 위치: {output}"
+            f"성공: {os.path.basename(source)}  |  형식: {format_label}  |  "
+            f"감지된 인코딩: {encoding}  |  저장 위치: {output}"
         )
         self.last_output_dir = os.path.dirname(output)
         self.settings.setValue("last_output_dir", self.last_output_dir)
         self.settings.setValue("last_output_file", output)
         self.open_folder_button.setEnabled(True)
 
-    def on_file_failed(self, source: str, reason: str) -> None:
-        self.log(f"실패: {os.path.basename(source)}  |  사유: {reason}")
+    def on_file_failed(self, source: str, format_label: str, reason: str) -> None:
+        self.log(f"실패: {os.path.basename(source)}  |  형식: {format_label}  |  사유: {reason}")
 
     def on_all_finished(self) -> None:
         self.select_button.setEnabled(True)
